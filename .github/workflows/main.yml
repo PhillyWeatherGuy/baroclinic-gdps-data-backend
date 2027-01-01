@@ -1,12 +1,8 @@
 name: Generate GDPS-AI Weather Maps (Live Hour-by-Hour)
 
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('GDPS-AI {0} {1}z', inputs.date, inputs.run) || (github.event.schedule == '20 3 * * *' && 'GDPS-AI 00z (live)' || github.event.schedule == '20 15 * * *' && 'GDPS-AI 12z (live)' || 'GDPS-AI build') }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('GDPS-AI {0} {1}z', inputs.date, inputs.run) || 'GDPS-AI build' }}
 
 on:
-  schedule:
-    # Fixed UTC schedule aligned to ECCC GDPS 15km Datamart release (~03:20 & 15:20 UTC)
-    - cron: '20 3 * * *'   # 00z run (10:20pm EST / 11:20pm EDT)
-    - cron: '20 15 * * *'  # 12z run (10:20am EST / 11:20am EDT)
   push:
     branches:
       - main
@@ -22,7 +18,7 @@ on:
         type: string
 
 concurrency:
-  group: gdps-${{ inputs.date || 'auto' }}-${{ inputs.run || (github.event.schedule == '20 3 * * *' && '00' || github.event.schedule == '20 15 * * *' && '12' || 'auto') }}
+  group: gdps-${{ inputs.date || 'auto' }}-${{ inputs.run || 'auto' }}
   cancel-in-progress: false
 
 jobs:
@@ -79,19 +75,6 @@ jobs:
         RUN_HOUR: ${{ inputs.run }}
       run: |
         PARAMS="${{ matrix.params }}"
-        if [ -z "$RUN_DATE" ] || [ -z "$RUN_HOUR" ]; then
-          case "${{ github.event.schedule }}" in
-            "20 3 * * *")
-              RUN_HOUR="00"
-              RUN_DATE="$(date -u +%Y%m%d)"
-              ;;
-            "20 15 * * *")
-              RUN_HOUR="12"
-              RUN_DATE="$(date -u +%Y%m%d)"
-              ;;
-          esac
-        fi
-
         if [ -n "$RUN_DATE" ] && [ -n "$RUN_HOUR" ]; then
           python processGDPS.py --date "$RUN_DATE" --run "$RUN_HOUR" --batch-name "${{ matrix.name }}" --batch-index ${{ matrix.batch_index }} ${{ matrix.prune_flag }} $PARAMS
         else
