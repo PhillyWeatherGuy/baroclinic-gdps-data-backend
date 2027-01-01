@@ -1165,30 +1165,34 @@ def upload_chunk_commit_to_hf(staging_dir, commit_msg, batch_index=0):
         print(f"  ⚠️ HF_TOKEN not set; skipping upload ({commit_msg})", flush=True)
         return
 
-    if batch_index > 0:
-        time.sleep(batch_index * 7)
+    all_files = [
+        fname for fname in os.listdir(staging_dir)
+        if os.path.isfile(os.path.join(staging_dir, fname))
+    ]
+    if not all_files:
+        return
 
-    from huggingface_hub import HfApi
-    api = HfApi(token=hf_token)
+    asset_tuples = [(os.path.join(staging_dir, f), f) for f in all_files if not f.endswith(".json")]
+    json_tuples = [(os.path.join(staging_dir, f), f) for f in all_files if f.endswith(".json")]
+
+    from huggingface_hub import batch_bucket_files
 
     max_attempts = 8
     for attempt in range(1, max_attempts + 1):
         try:
-            api.upload_folder(
-                folder_path=staging_dir,
-                repo_id=HF_DATASET_REPO,
-                repo_type="dataset",
-                commit_message=commit_msg,
-            )
-            print(f"  ✅ HF commit pushed: {commit_msg}", flush=True)
+            if asset_tuples:
+                batch_bucket_files(bucket_id=HF_DATASET_REPO, add=asset_tuples, token=hf_token)
+            if json_tuples:
+                batch_bucket_files(bucket_id=HF_DATASET_REPO, add=json_tuples, token=hf_token)
+            print(f"  ✅ HF bucket upload pushed: {commit_msg}", flush=True)
             return
         except Exception as e:
             if attempt == max_attempts:
-                print(f"  ❌ HF commit failed after {max_attempts} attempts ({commit_msg}): {e}", flush=True)
+                print(f"  ❌ HF bucket upload failed after {max_attempts} attempts ({commit_msg}): {e}", flush=True)
                 return
             backoff = min(60.0, (2.0 ** attempt) + random.uniform(1.0, 5.0))
             print(
-                f"  ⚠️ HF commit collision/error (attempt {attempt}/{max_attempts}), retrying in {backoff:.1f}s: {e}",
+                f"  ⚠️ HF bucket error (attempt {attempt}/{max_attempts}), retrying in {backoff:.1f}s: {e}",
                 flush=True,
             )
             time.sleep(backoff)
@@ -1201,12 +1205,15 @@ def prune_old_huggingface_runs(repo_id=HF_DATASET_REPO, days_to_keep=3):
 
     cutoff_date = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days_to_keep)
     cutoff_int = int(cutoff_date.strftime("%Y%m%d"))
-    print(f"\n🧹 Checking for GDPS HF runs older than {cutoff_date.strftime('%Y-%m-%d')} (>{days_to_keep} days)...", flush=True)
+    print(f"\n🧹 Checking for GDPS HF bucket runs older than {cutoff_date.strftime('%Y-%m-%d')} (>{days_to_keep} days)...", flush=True)
 
     try:
-        from huggingface_hub import HfApi, CommitOperationDelete
-        api = HfApi(token=hf_token)
-        all_files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
+        from huggingface_hub import list_bucket_tree, delete_bucket_files
+        all_files = [
+            item.path
+            for item in list_bucket_tree(bucket_id=repo_id, token=hf_token)
+            if getattr(item, "type", "file") == "file"
+        ]
         files_to_delete = []
         for fname in all_files:
             match = re.search(r"_(\d{8})_", fname)
@@ -1215,32 +1222,13 @@ def prune_old_huggingface_runs(repo_id=HF_DATASET_REPO, days_to_keep=3):
 
         if files_to_delete:
             print(f"  🗑️ Deleting {len(files_to_delete)} expired files...", flush=True)
-            for i in range(0, len(files_to_delete), 200):
-                batch = files_to_delete[i:i + 200]
-                ops = [CommitOperationDelete(path_in_repo=f) for f in batch]
-                api.create_commit(
-                    repo_id=repo_id,
-                    repo_type="dataset",
-                    operations=ops,
-                    commit_message=f"Prune GDPS runs older than {days_to_keep} days ({i + len(batch)}/{len(files_to_delete)})",
-                )
+            delete_bucket_files(bucket_id=repo_id, delete=files_to_delete, token=hf_token)
             print("  ✅ Pruning complete!", flush=True)
         else:
             print("  ✨ No expired files found.", flush=True)
-
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
-        if now_utc.weekday() == 6 and now_utc.hour < 6:
-            try:
-                api.super_squash_history(
-                    repo_id=repo_id,
-                    repo_type="dataset",
-                    commit_message="Automated weekly history reset",
-                )
-                print("  🎉 Sunday weekly history squash complete!", flush=True)
-            except Exception as e:
-                print(f"  ⚠️ Weekly squash skipped: {e}", flush=True)
     except Exception as e:
-        print(f"  ⚠️ Could not prune old HF files: {e}", flush=True)
+        print(f"  ⚠️ Could not prune old HF bucket files: {e}", flush=True)
+
 
 
 # ---------------------------------------------------------------------------
