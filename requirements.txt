@@ -1,0 +1,8 @@
+numpy
+xarray
+cfgrib
+eccodes
+requests
+opencv-python-headless
+contourpy
+huggingface_hub
