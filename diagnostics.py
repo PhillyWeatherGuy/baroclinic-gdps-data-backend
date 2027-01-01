@@ -1,0 +1,333 @@
+# diagnostics.py
+# Vectorized atmospheric dynamics & thermodynamics helpers for BaroClinic GDPS-AI backend.
+import numpy as np
+import cv2
+
+EARTH_RADIUS = 6371229.0   # m
+OMEGA_EARTH = 7.2921e-5    # rad/s
+GRAVITY = 9.80665          # m/s^2
+R_DRY = 287.05             # J/(kg K)
+CP_DRY = 1004.0            # J/(kg K)
+L_VAP = 2.5e6              # J/kg
+KAPPA = R_DRY / CP_DRY     # ~0.2857
+
+
+def smooth_2d(arr, sigma=1.1):
+    """Light Gaussian smoothing with cyclic longitude wrap and replicated poles."""
+    clean = np.nan_to_num(arr, nan=0.0).astype(np.float32)
+    if sigma <= 0:
+        return clean
+    pad = max(3, min(clean.shape[1] - 1, int(round(sigma * 3.0))))
+    padded = np.pad(clean, ((0, 0), (pad, pad)), mode="wrap")
+    ksize = pad * 2 + 1
+    blurred = cv2.GaussianBlur(
+        padded, (ksize, ksize), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REPLICATE
+    )
+    return blurred[:, pad:-pad]
+
+
+def grid_metrics(lats_deg, lons_deg):
+    """
+    Returns (dx, dy, f_coriolis) for a regular lat/lon grid (H, W).
+    Handles descending latitudes (90 -> -90) so d/dy always points North.
+    """
+    lat_rad = np.deg2rad(lats_deg.astype(np.float64))
+    dlat_rad = np.gradient(lat_rad)
+    dlon_rad = np.deg2rad(np.abs(np.median(np.diff(lons_deg.astype(np.float64)))))
+
+    cos_lat = np.maximum(0.08, np.cos(lat_rad))[:, None]
+    dx = EARTH_RADIUS * cos_lat * dlon_rad
+    dy = EARTH_RADIUS * dlat_rad[:, None]
+    f = (2.0 * OMEGA_EARTH * np.sin(lat_rad))[:, None]
+    return dx.astype(np.float32), dy.astype(np.float32), f.astype(np.float32)
+
+
+def d_dx(arr, dx):
+    """Cyclic zonal derivative (zero seam artifact at +-180 deg)."""
+    return ((np.roll(arr, -1, axis=-1) - np.roll(arr, 1, axis=-1)) / (2.0 * dx)).astype(np.float32)
+
+
+def d_dy(arr, dy):
+    """Meridional derivative pointing North."""
+    return (np.gradient(arr, axis=0) / dy).astype(np.float32)
+
+
+def compute_temp_advection_and_frontogenesis(t_k, u_ms, v_ms, lats, lons):
+    """
+    Returns:
+      adv_c_hr:  Temperature advection in C/hr (-V . grad(T) * 3600)
+      fronto:    2D Petterssen frontogenesis in K / 100km / 3hr
+    """
+    dx, dy, _ = grid_metrics(lats, lons)
+    # Slight scale adjustment for 0.15 deg grid so synoptic smoothness matches 0.25 deg IFS/GFS
+    t_s = smooth_2d(t_k, sigma=1.6)
+    u_s = smooth_2d(u_ms, sigma=1.6)
+    v_s = smooth_2d(v_ms, sigma=1.6)
+
+    dT_dx = d_dx(t_s, dx)
+    dT_dy = d_dy(t_s, dy)
+    adv_c_hr = -(u_s * dT_dx + v_s * dT_dy) * 3600.0
+
+    du_dx = d_dx(u_s, dx)
+    du_dy = d_dy(u_s, dy)
+    dv_dx = d_dx(v_s, dx)
+    dv_dy = d_dy(v_s, dy)
+
+    grad_mag = np.hypot(dT_dx, dT_dy)
+    grad_safe = np.maximum(1e-7, grad_mag)
+
+    num = (
+        -dT_dx * (du_dx * dT_dx + dv_dx * dT_dy)
+        -dT_dy * (du_dy * dT_dx + dv_dy * dT_dy)
+    )
+    fronto_si = np.where(grad_mag > 1e-6, num / grad_safe, 0.0)
+    fronto = fronto_si * 1e5 * 10800.0
+    return adv_c_hr.astype(np.float32), fronto.astype(np.float32)
+
+
+def compute_q_vector(t_k, z_m2s2, level_hpa, lats, lons):
+    """
+    Computes geostrophic Q-vector magnitude (scaled 1e13) and Q-vector divergence (scaled 1e16).
+    Expects geopotential z_m2s2 in m^2/s^2 (multiply gpm by GRAVITY before calling).
+    Masks the equatorial band (|lat| < 5 deg) to avoid division-by-zero in Coriolis f.
+    """
+    dx, dy, f = grid_metrics(lats, lons)
+    eq_taper = np.clip((np.abs(lats) - 5.0) / 5.0, 0.0, 1.0)[:, None].astype(np.float32)
+    f_safe = np.where(np.abs(f) < 1.2e-5, np.where(f >= 0, 1.2e-5, -1.2e-5), f)
+
+    t_s = smooth_2d(t_k, sigma=2.2)
+    phi_s = smooth_2d(z_m2s2, sigma=2.2)
+
+    u_g = -(1.0 / f_safe) * d_dy(phi_s, dy) * eq_taper
+    v_g = (1.0 / f_safe) * d_dx(phi_s, dx) * eq_taper
+
+    dT_dx = d_dx(t_s, dx)
+    dT_dy = d_dy(t_s, dy)
+    dug_dx = d_dx(u_g, dx)
+    dug_dy = d_dy(u_g, dy)
+    dvg_dx = d_dx(v_g, dx)
+    dvg_dy = d_dy(v_g, dy)
+
+    p_pa = float(level_hpa) * 100.0
+    coef = -(R_DRY / p_pa)
+    q1 = coef * (dug_dx * dT_dx + dvg_dx * dT_dy)
+    q2 = coef * (dug_dy * dT_dx + dvg_dy * dT_dy)
+
+    q_mag = np.hypot(q1, q2) * 1e13 * eq_taper
+    q_div = (d_dx(q1, dx) + d_dy(q2, dy)) * 1e16 * eq_taper
+    return q_mag.astype(np.float32), q_div.astype(np.float32)
+
+
+def compute_ivt_or_layer_transport(q_dict, u_dict, v_dict, levels_hpa, as_mean_gkg_ms=False):
+    """
+    Trapezoidal pressure integral for Integrated Vapor Transport (kg/m/s):
+      IVT = (1/g) * sqrt((int q u dp)^2 + (int q v dp)^2)
+    """
+    lvls = sorted([int(l) for l in levels_hpa], reverse=True)
+    if as_mean_gkg_ms:
+        q_stack = np.stack([q_dict[l] for l in lvls], axis=0) * 1000.0
+        u_stack = np.stack([u_dict[l] for l in lvls], axis=0)
+        v_stack = np.stack([v_dict[l] for l in lvls], axis=0)
+        return np.hypot(np.mean(q_stack * u_stack, axis=0), np.mean(q_stack * v_stack, axis=0)).astype(np.float32)
+
+    qu_int = np.zeros_like(q_dict[lvls[0]], dtype=np.float32)
+    qv_int = np.zeros_like(q_dict[lvls[0]], dtype=np.float32)
+    for i in range(len(lvls) - 1):
+        p0, p1 = lvls[i], lvls[i + 1]
+        dp_pa = float(p0 - p1) * 100.0
+        qu_int += 0.5 * (q_dict[p0] * u_dict[p0] + q_dict[p1] * u_dict[p1]) * dp_pa
+        qv_int += 0.5 * (q_dict[p0] * v_dict[p0] + q_dict[p1] * v_dict[p1]) * dp_pa
+
+    return (np.hypot(qu_int, qv_int) / GRAVITY).astype(np.float32)
+
+
+def compute_pwat_mm(q_dict, levels_hpa, psfc_pa=None, q_sfc=None):
+    """
+    Exact column-integrated precipitable water (kg/m^2 = mm):
+      PWAT = (1/g) * int_{p_top}^{p_sfc} q dp
+    Clips underground pressure levels cleanly using surface pressure (Pressure_Sfc)
+    so high terrain (Rockies, Andes, Tibet) is not overestimated.
+    """
+    lvls = sorted([int(l) for l in levels_hpa], reverse=True)
+    ref = q_dict[lvls[0]]
+    pw_int = np.zeros_like(ref, dtype=np.float32)
+
+    if psfc_pa is not None:
+        ps = np.clip(np.nan_to_num(psfc_pa, nan=101325.0).astype(np.float32), 30000.0, 108000.0)
+        # Optional near-surface slab if p_sfc > lowest isobaric level (e.g. sea level > 1000 hPa)
+        p_low_pa = float(lvls[0]) * 100.0
+        if q_sfc is not None:
+            dp_bot = np.maximum(0.0, ps - p_low_pa)
+            pw_int += 0.5 * (np.maximum(0.0, q_sfc) + np.maximum(0.0, q_dict[lvls[0]])) * dp_bot
+
+        for i in range(len(lvls) - 1):
+            p0_pa = float(lvls[i]) * 100.0
+            p1_pa = float(lvls[i + 1]) * 100.0
+            q0 = np.maximum(0.0, np.nan_to_num(q_dict[lvls[i]], nan=0.0))
+            q1 = np.maximum(0.0, np.nan_to_num(q_dict[lvls[i + 1]], nan=0.0))
+
+            p_bot = np.minimum(ps, p0_pa)
+            dp = np.maximum(0.0, p_bot - p1_pa)
+            # Linearly interpolate q at p_bot when surface cuts through this slab
+            frac = np.clip((p_bot - p1_pa) / (p0_pa - p1_pa), 0.0, 1.0)
+            q_bot = q1 + frac * (q0 - q1)
+            pw_int += 0.5 * (q_bot + q1) * dp
+    else:
+        for i in range(len(lvls) - 1):
+            p0, p1 = lvls[i], lvls[i + 1]
+            dp_pa = float(p0 - p1) * 100.0
+            q0 = np.maximum(0.0, np.nan_to_num(q_dict[p0], nan=0.0))
+            q1 = np.maximum(0.0, np.nan_to_num(q_dict[p1], nan=0.0))
+            pw_int += 0.5 * (q0 + q1) * dp_pa
+
+    return (pw_int / GRAVITY).astype(np.float32)
+
+
+def compute_kuchera_slr(t_levels_dict):
+    """
+    Kuchera Snow-to-Liquid Ratio from max temperature (K) in the lowest ~500mb (1000..500 hPa).
+    """
+    t_max = np.maximum.reduce([np.nan_to_num(arr, nan=273.15) for arr in t_levels_dict.values()])
+    slr = np.where(
+        t_max > 271.16,
+        np.maximum(5.0, 12.0 + 2.0 * (271.16 - t_max)),
+        np.minimum(30.0, 12.0 + (271.16 - t_max))
+    )
+    return slr.astype(np.float32)
+
+
+def compute_apparent_temperature_k(t_k, d_k, u_ms, v_ms):
+    """
+    Computes 2m Apparent Temperature (NOAA Wind Chill when cold & windy,
+    NOAA Rothfusz Heat Index when warm & humid, otherwise raw 2m temp).
+    Returns values in Kelvin.
+    """
+    t_f = (t_k - 273.15) * 1.8 + 32.0
+    d_c = d_k - 273.15
+    t_c = t_k - 273.15
+
+    e = 6.112 * np.exp((17.67 * d_c) / np.maximum(1e-4, d_c + 243.5))
+    es = 6.112 * np.exp((17.67 * t_c) / np.maximum(1e-4, t_c + 243.5))
+    rh = np.clip(100.0 * (e / np.maximum(1e-4, es)), 0.0, 100.0)
+
+    wind_mph = np.hypot(u_ms, v_ms) * 2.236936
+    app_f = t_f.copy()
+
+    wc_mask = (t_f <= 50.0) & (wind_mph >= 3.0)
+    if np.any(wc_mask):
+        w_pow = np.power(np.maximum(0.1, wind_mph[wc_mask]), 0.16)
+        app_f[wc_mask] = (
+            35.74
+            + 0.6215 * t_f[wc_mask]
+            - 35.75 * w_pow
+            + 0.4275 * t_f[wc_mask] * w_pow
+        )
+
+    hi_mask = (t_f >= 80.0)
+    if np.any(hi_mask):
+        t_m = t_f[hi_mask]
+        r_m = rh[hi_mask]
+        hi = (
+            -42.379
+            + 2.04901523 * t_m
+            + 10.14333127 * r_m
+            - 0.22475541 * t_m * r_m
+            - 0.00683783 * (t_m ** 2)
+            - 0.05481717 * (r_m ** 2)
+            + 0.00122874 * (t_m ** 2) * r_m
+            + 0.00085282 * t_m * (r_m ** 2)
+            - 0.00000199 * (t_m ** 2) * (r_m ** 2)
+        )
+        app_f[hi_mask] = np.maximum(t_m, hi)
+
+    return ((app_f - 32.0) / 1.8 + 273.15).astype(np.float32)
+
+
+def compute_saturated_theta_e(t_k, p_hpa):
+    """Saturated equivalent potential temperature theta_e* (K)."""
+    t_s = np.clip(np.nan_to_num(t_k, nan=273.15), 160.0, 340.0)
+    p_pa = float(p_hpa) * 100.0
+    theta = t_s * ((1000.0 / float(p_hpa)) ** KAPPA)
+    es = 611.2 * np.exp((17.67 * (t_s - 273.15)) / np.maximum(1.0, t_s - 29.65))
+    ws = 0.622 * es / np.maximum(100.0, p_pa - es)
+    ws = np.clip(ws, 0.0, 0.08)
+    return (theta * np.exp((L_VAP * ws) / (CP_DRY * t_s))).astype(np.float32)
+
+
+def compute_layer_sepv(t_bot, u_bot, v_bot, p_bot, t_top, u_top, v_top, p_top, lats, lons):
+    """
+    Saturated Equivalent Potential Vorticity (SEPV) in PVU for a pressure layer [p_bot, p_top].
+    """
+    dx, dy, f = grid_metrics(lats, lons)
+    dp_pa = float(p_top - p_bot) * 100.0
+
+    te_bot = smooth_2d(compute_saturated_theta_e(t_bot, p_bot), sigma=1.6)
+    te_top = smooth_2d(compute_saturated_theta_e(t_top, p_top), sigma=1.6)
+    te_mid = 0.5 * (te_bot + te_top)
+
+    u_mid = smooth_2d(0.5 * (u_bot + u_top), sigma=1.6)
+    v_mid = smooth_2d(0.5 * (v_bot + v_top), sigma=1.6)
+
+    du_dp = (smooth_2d(u_top, 1.6) - smooth_2d(u_bot, 1.6)) / dp_pa
+    dv_dp = (smooth_2d(v_top, 1.6) - smooth_2d(v_bot, 1.6)) / dp_pa
+    dte_dp = (te_top - te_bot) / dp_pa
+    dte_dx = d_dx(te_mid, dx)
+    dte_dy = d_dy(te_mid, dy)
+
+    zeta = d_dx(v_mid, dx) - d_dy(u_mid, dy)
+    abs_vort = f + zeta
+
+    sepv = -GRAVITY * (du_dp * dte_dy - dv_dp * dte_dx + abs_vort * dte_dp) * 1e6
+    return np.clip(sepv, -20.0, 20.0).astype(np.float32)
+
+
+def compute_2pvu_theta(t_dict, u_dict, v_dict, levels_hpa, lats, lons, target_pvu=2.0):
+    """
+    Finds the dynamic tropopause (|PV| = 2.0 PVU) across upper pressure levels
+    using full pressure-coordinate Ertel PV and searches top-down.
+    Returns Potential Temperature theta (K), clamped to [170, 550] K.
+    """
+    dx, dy, f = grid_metrics(lats, lons)
+    lvls = sorted([int(l) for l in levels_hpa], reverse=True)
+    n_lvl = len(lvls)
+    H, W = lats.shape[0], lons.shape[0]
+
+    p_pa = np.array([l * 100.0 for l in lvls], dtype=np.float32)
+    u_3d = np.zeros((n_lvl, H, W), dtype=np.float32)
+    v_3d = np.zeros((n_lvl, H, W), dtype=np.float32)
+    theta_3d = np.zeros((n_lvl, H, W), dtype=np.float32)
+    abs_vort_3d = np.zeros((n_lvl, H, W), dtype=np.float32)
+    dtheta_dx_3d = np.zeros((n_lvl, H, W), dtype=np.float32)
+    dtheta_dy_3d = np.zeros((n_lvl, H, W), dtype=np.float32)
+
+    for i, l in enumerate(lvls):
+        t_s = smooth_2d(t_dict[l], sigma=1.1)
+        u_s = smooth_2d(u_dict[l], sigma=1.1)
+        v_s = smooth_2d(v_dict[l], sigma=1.1)
+        u_3d[i] = u_s
+        v_3d[i] = v_s
+        theta_3d[i] = t_s * ((1000.0 / float(l)) ** KAPPA)
+        abs_vort_3d[i] = f + (d_dx(v_s, dx) - d_dy(u_s, dy))
+        dtheta_dx_3d[i] = d_dx(theta_3d[i], dx)
+        dtheta_dy_3d[i] = d_dy(theta_3d[i], dy)
+
+    dtheta_dp = np.gradient(theta_3d, p_pa, axis=0)
+    du_dp = np.gradient(u_3d, p_pa, axis=0)
+    dv_dp = np.gradient(v_3d, p_pa, axis=0)
+
+    pv_3d = np.abs(
+        -GRAVITY * (du_dp * dtheta_dy_3d - dv_dp * dtheta_dx_3d + abs_vort_3d * dtheta_dp) * 1e6
+    )
+
+    out_theta = np.full((H, W), np.nan, dtype=np.float32)
+    for i in range(n_lvl - 2, -1, -1):
+        pv_hi, pv_lo = pv_3d[i + 1], pv_3d[i]
+        th_hi, th_lo = theta_3d[i + 1], theta_3d[i]
+        cross = np.isnan(out_theta) & (pv_hi >= target_pvu) & (pv_lo < target_pvu)
+        if np.any(cross):
+            frac = (pv_hi[cross] - target_pvu) / np.maximum(1e-4, pv_hi[cross] - pv_lo[cross])
+            out_theta[cross] = th_hi[cross] + np.clip(frac, 0.0, 1.0) * (th_lo[cross] - th_hi[cross])
+
+    out_theta = np.where(np.isnan(out_theta) & (pv_3d[0] >= target_pvu), theta_3d[0], out_theta)
+    out_theta = np.where(np.isnan(out_theta), theta_3d[-1], out_theta)
+    return np.clip(out_theta, 170.0, 550.0).astype(np.float32)
