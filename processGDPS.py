@@ -19,7 +19,7 @@ import cv2
 import contourpy
 import gzip
 import struct
-import diagnostics as diag
+import diagnostics as diag 
 
 os.environ["GDAL_NUM_THREADS"] = "ALL_CPUS"
 if hasattr(sys.stdout, "reconfigure"):
