@@ -1495,6 +1495,144 @@ def run_live_gdps_batch(param_keys, target_date, chosen_run, batch_name="batch",
     print(f"⏱️ [GDPS-AI {batch_name}] Finished in {time.perf_counter() - run_start:.1f}s || {work}", flush=True)
 
 
+def run_live_gdps_cubes(target_date, chosen_run, batch_index=4):
+    from cube_packer import CubeCoordinator, CUBE_LEVELS, OMEGA_LEVELS
+
+    work_dir = os.path.join("/tmp", f"gdps_cubes_{target_date}_{chosen_run}z")
+    if os.path.exists(work_dir):
+        shutil.rmtree(work_dir, ignore_errors=True)
+    os.makedirs(work_dir, exist_ok=True)
+    dl_tmp_dir = os.path.join(work_dir, "dl_tmp")
+    os.makedirs(dl_tmp_dir, exist_ok=True)
+
+    core_tokens = set()
+    for l in CUBE_LEVELS:
+        core_tokens.update([
+            isbl("AirTemp", l), isbl("RelativeHumidity", l),
+            isbl("WindU", l), isbl("WindV", l), isbl("GeopotentialHeight", l)
+        ])
+    for l in OMEGA_LEVELS:
+        core_tokens.add(isbl("VerticalVelocity", l))
+    sfc_tokens = {"Pressure_Sfc", "AirTemp_AGL-2m", "DewPoint_AGL-2m", "WindU_AGL-10m", "WindV_AGL-10m"}
+
+    cube_coord = None
+    step_done = set()
+    step_first_gap_seen = {}
+    next_chunk_to_seal = 0
+    run_start = time.monotonic()
+    last_progress_at = run_start
+    any_step_processed = False
+
+    def _seal_ready_chunks(force_all=False):
+        nonlocal next_chunk_to_seal
+        if cube_coord is None:
+            return
+        while next_chunk_to_seal < len(CHUNK_DEFINITIONS):
+            c_idx = next_chunk_to_seal
+            c_steps = CHUNK_DEFINITIONS[c_idx]
+            if not force_all and any(s not in step_done for s in c_steps):
+                break
+            stage_dir = os.path.join(work_dir, f"stage_c{c_idx}")
+            os.makedirs(stage_dir, exist_ok=True)
+            n_tiles = cube_coord.seal_block_into_staging(c_idx, c_steps, stage_dir, gzip_threads=GZIP_THREADS)
+            if n_tiles > 0:
+                msg = f"GDPS {target_date} {chosen_run}z [cubes] block {c_idx} (F{c_steps[0]:03d}-F{c_steps[-1]:03d}, {n_tiles} tiles)"
+                print(f"  📦 {msg}", flush=True)
+                upload_chunk_commit_to_hf(stage_dir, msg, batch_index=batch_index)
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            next_chunk_to_seal += 1
+
+    try:
+        while next_chunk_to_seal < len(CHUNK_DEFINITIONS):
+            pending_steps = [s for s in FORECAST_STEPS if s not in step_done]
+            if not pending_steps:
+                _seal_ready_chunks(force_all=True)
+                break
+
+            listings = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as list_pool:
+                futs = {list_pool.submit(list_datamart_step_tokens, target_date, chosen_run, s): s for s in pending_steps[:16]}
+                for fut in concurrent.futures.as_completed(futs):
+                    s = futs[fut]
+                    b_url, toks = fut.result()
+                    if b_url and toks:
+                        listings[s] = (b_url, toks)
+
+            highest_available = max(listings.keys()) if listings else -1
+            made_progress = False
+
+            for step in sorted(listings.keys()):
+                base_url, avail_toks = listings[step]
+                if not core_tokens.issubset(avail_toks):
+                    continue
+
+                needed = core_tokens | (sfc_tokens & avail_toks)
+                hour_cache = {}
+                lats, lons = None, None
+                with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_DOWNLOAD_WORKERS) as dl_pool:
+                    dl_futs = {
+                        dl_pool.submit(fetch_and_decode_gdps_token, base_url, target_date, chosen_run, step, tok, dl_tmp_dir): tok
+                        for tok in sorted(needed)
+                    }
+                    for fut in concurrent.futures.as_completed(dl_futs):
+                        tok = dl_futs[fut]
+                        arr, la, lo = fut.result()
+                        if arr is not None:
+                            hour_cache[tok] = arr
+                            if lats is None:
+                                lats, lons = la, lo
+
+                if lats is None:
+                    continue
+                if cube_coord is None:
+                    cube_coord = CubeCoordinator("gdps", target_date, chosen_run, (len(lats), len(lons)), work_dir, lon_max=179.85)
+
+                fields = {}
+                for l in CUBE_LEVELS:
+                    l_int = int(l)
+                    fields[("pl", "t", l_int)] = hour_cache.get(isbl("AirTemp", l))
+                    fields[("pl", "r", l_int)] = hour_cache.get(isbl("RelativeHumidity", l))
+                    fields[("pl", "u", l_int)] = hour_cache.get(isbl("WindU", l))
+                    fields[("pl", "v", l_int)] = hour_cache.get(isbl("WindV", l))
+                    fields[("pl", "gh", l_int)] = hour_cache.get(isbl("GeopotentialHeight", l))
+                for l in OMEGA_LEVELS:
+                    fields[("pl", "w", int(l))] = hour_cache.get(isbl("VerticalVelocity", l))
+                fields[("sfc", "sp", None)] = hour_cache.get("Pressure_Sfc")
+                fields[("sfc", "t2m", None)] = hour_cache.get("AirTemp_AGL-2m")
+                fields[("sfc", "2d", None)] = hour_cache.get("DewPoint_AGL-2m")
+                fields[("sfc", "10u", None)] = hour_cache.get("WindU_AGL-10m")
+                fields[("sfc", "10v", None)] = hour_cache.get("WindV_AGL-10m")
+
+                cube_coord.stage_step(step, fields)
+                hour_cache.clear()
+                fields.clear()
+                step_done.add(step)
+                step_first_gap_seen.pop(step, None)
+                made_progress = True
+                any_step_processed = True
+                last_progress_at = time.monotonic()
+                print(f"  🧊 [gdps-cube] Staged F{step:03d} ({len(step_done)}/{len(FORECAST_STEPS)})", flush=True)
+                _seal_ready_chunks(force_all=False)
+
+            now_mono = time.monotonic()
+            for step in FORECAST_STEPS:
+                if step not in step_done and step < highest_available:
+                    first_seen = step_first_gap_seen.setdefault(step, now_mono)
+                    if (now_mono - first_seen) >= GDPS_GAP_SKIP_SEC:
+                        step_done.add(step)
+                        _seal_ready_chunks(force_all=False)
+
+            if not made_progress:
+                idle = time.monotonic() - last_progress_at
+                limit = GDPS_STALL_TIMEOUT_SEC if any_step_processed else GDPS_INITIAL_WAIT_SEC
+                if idle >= limit:
+                    _seal_ready_chunks(force_all=True)
+                    break
+                time.sleep(GDPS_POLL_INTERVAL_SEC)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     target_params = []
     custom_run = None
@@ -1502,6 +1640,7 @@ if __name__ == "__main__":
     run_prune = False
     batch_name = "batch"
     batch_index = 0
+    cubes_only = False
 
     args = sys.argv[1:]
     i = 0
@@ -1524,9 +1663,17 @@ if __name__ == "__main__":
         elif args[i] == "--no-prune":
             run_prune = False
             i += 1
+        elif args[i] == "--cubes-only":
+            cubes_only = True
+            i += 1
         else:
             target_params.append(args[i])
             i += 1
+
+    if cubes_only:
+        chosen_run, target_date = resolve_run_cycle(custom_run, custom_date)
+        run_live_gdps_cubes(target_date=target_date, chosen_run=chosen_run, batch_index=batch_index)
+        sys.exit(0)
 
     if not target_params:
         target_params = list(load_all_parameter_configs().keys())
